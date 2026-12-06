@@ -1,0 +1,53 @@
+# Temporary read-only proof that the 2.2.0 release can be read from this repository's own
+# GitHub Packages registry with the job's built-in token. Runs only on a pull request that
+# touches this file; the pull request is closed unmerged after the run.
+name: verify-package-read
+on:
+  pull_request:
+    paths:
+      - .github/workflows/verify-package-read.yml
+permissions: {}
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          server-id: github
+          server-username: GITHUB_ACTOR
+          server-password: GITHUB_TOKEN
+      - name: Resolve 2.2.0 from an empty local repository
+        env:
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: '2.2.0'
+        run: |
+          set -euo pipefail
+          repo_url="https://maven.pkg.github.com/${GITHUB_REPOSITORY}"
+          [[ "${repo_url}" == "https://maven.pkg.github.com/lonewatt/freedriver" ]] || { echo "unexpected registry ${repo_url}"; exit 1; }
+          local_repo="$(mktemp -d "${RUNNER_TEMP}/m2-empty.XXXXXX")"
+          # Only these twelve coordinates are read: the release's declared set.
+          pom_only="freedriver-parent freedriver-bom freedriver-3p-bom freedriver-jakarta-bom"
+          jars="jsonlink-api jsonlink math-jpa victron victron-jpa inotify-cdi metrics architecture-rules"
+          get() {
+            mvn --batch-mode --no-transfer-progress -Dmaven.repo.local="${local_repo}" \
+              org.apache.maven.plugins:maven-dependency-plugin:3.8.1:get \
+              -DremoteRepositories="github::default::${repo_url}" \
+              -Dartifact="io.freedriver:${1}:${VERSION}:${2}" -Dtransitive=false
+            local dir="${local_repo}/io/freedriver/${1}/${VERSION}"
+            local file="${dir}/${1}-${VERSION}.${2}"
+            [[ -s "${file}" ]] || { echo "missing or empty ${file}"; exit 1; }
+            # Maven records which repository each file came from; it must be this registry's id, never central.
+            grep -Eq ">github[-=]" "${dir}/_remote.repositories" || { echo "no registry origin marker for ${1}.${2}"; cat "${dir}/_remote.repositories"; exit 1; }
+            if grep -Eq ">central" "${dir}/_remote.repositories"; then echo "${1}.${2} came from central"; exit 1; fi
+            echo "ok ${1}:${VERSION}:${2} $(wc -c < "${file}") bytes origin=$(grep -E ">github" "${dir}/_remote.repositories" | grep "${1}-${VERSION}.${2}" | head -1)"
+          }
+          for a in ${pom_only}; do get "${a}" pom; done
+          for a in ${jars}; do get "${a}" pom; get "${a}" jar; done
+          echo "resolved 4 pom-only + 8 modules (pom and jar) from ${repo_url}"
